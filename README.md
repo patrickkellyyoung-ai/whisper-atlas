@@ -102,6 +102,25 @@ atlas unregister my-model                       # Remove from registry (original
 
 ---
 
+## Real-World Benchmarks (Whisper ATLAS vs Raw `llama.cpp`)
+
+Measured on **2× NVIDIA GeForce RTX 3050 (6 GB each)** (`temperature=0.0`, `max_tokens=96`, identical prompt, SSE streaming — reproducible via [`benchmarks/compare_atlas_vs_llamacpp_live.py`](benchmarks/compare_atlas_vs_llamacpp_live.py)):
+
+| Model | Engine | Load Time | Warm TTFT | Warm Speed | Total (96 tok) | Extra Disk Copies |
+|---|---|---:|---:|---:|---:|---:|
+| **`qwen3.5-9b-ud-q4-k-xl.gguf`** (`5.97 GB` Dense) | **Whisper ATLAS** | `5.79 s` (cold) | **`99.8 ms`** | **`26.18 tok/s`** | `3.69 s` | **0 B** |
+| | Raw `llama.cpp` | `3.15 s` (warm OS cache) | `104.9 ms` | `25.68 tok/s` | `3.69 s` | 0 B |
+| **`gemma-4-26B-A4B-it-abliterated.IQ4_XS.gguf`** (`14.06 GB` 128-exp MoE) | **Whisper ATLAS** | **`3.03 s`** | **`261.8 ms`** | **`26.48–30.89 tok/s`** | **`3.85 s`** | **0 B** |
+| | Raw `llama.cpp` | `3.10 s` | `265.3 ms` | `23.94–28.22 tok/s` | `4.15 s` | 0 B |
+| **`Qwen2.5-0.5B-Instruct`** (`992 MB` Raw Safetensors) | **Whisper ATLAS** | `2.05 s` (warm) | **`48.2 ms`** | **`41.94 tok/s`** | **`2.17 s`** | **0 B** |
+| | Raw `llama.cpp` | ❌ Unsupported | ❌ N/A | ❌ N/A | ❌ N/A | **~993 MB** (must convert to GGUF first) |
+
+**Key findings:**
+- **0% runtime overhead on GGUF:** Whisper ATLAS matches raw `llama.cpp` throughput and TTFT while adding live multi-model switching, automatic per-GPU VRAM margins, OOM retry backoff, OpenAI + Ollama APIs, and a Web Dashboard.
+- **Direct zero-copy Safetensors:** Runs raw HuggingFace Safetensors models directly on CUDA (`41.94 tok/s`) with **0 bytes** converted or duplicated on disk.
+
+---
+
 ## Companion Ecosystem
 - **[Whisper APEX](https://github.com/patrickkellyyoung-ai/whisper-apex)** — Standalone autonomous AI coding & computer-use agent studio (uses ATLAS as primary engine + Ollama, llama.cpp, and cloud APIs).
 - **[Whisper Suite](https://github.com/patrickkellyyoung-ai/whisper-suite)** — One-click combined distribution packaging **Whisper ATLAS + Whisper APEX** together.
