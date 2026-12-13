@@ -737,13 +737,20 @@ class UnifiedAtlasHandler(BaseHTTPRequestHandler):
     def _handle_openai_chat(self, body: dict[str, Any]) -> None:
         rt = self.server.runtime
         model_name = body.get("model")
+        if not model_name:
+            if rt._loaded:
+                model_name = next(iter(rt._loaded.keys()))
+            else:
+                listed = rt.list_models()
+                if listed:
+                    model_name = listed[0]["alias"]
         messages = body.get("messages")
         if not model_name or not isinstance(messages, list) or not messages:
             self._send_json(400, openai_error("model and non-empty messages are required", code="invalid_request"))
             return
-        max_tokens = int(body.get("max_tokens", 256))
-        temperature = float(body.get("temperature", 0.7))
-        top_p = float(body.get("top_p", 0.95))
+        max_tokens = int(body.get("max_tokens") or 1024)
+        temperature = float(0.7 if body.get("temperature") is None else body.get("temperature"))
+        top_p = float(0.95 if body.get("top_p") is None else body.get("top_p"))
         stream = bool(body.get("stream", False))
         cmpl_id = f"chatcmpl-atlas-{int(time.time() * 1000)}"
         created = int(time.time())
