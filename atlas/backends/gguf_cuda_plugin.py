@@ -119,7 +119,8 @@ class GgufCudaPluginModel:
 
         size_mb = Path(self.model_path).stat().st_size / (1024 * 1024)
         gpus = detect_gpu_vram_mb()
-        cpu_threads = max(1, (os.cpu_count() or 4) // 2)
+        profile = os.environ.get("ATLAS_PROFILE", "default").strip().lower()
+        cpu_threads = int(os.environ.get("ATLAS_THREADS") or (8 if profile == "swarm" else max(1, (os.cpu_count() or 4) // 2)))
 
         base_cmd = [
             str(self.engine_path),
@@ -136,11 +137,30 @@ class GgufCudaPluginModel:
             total_free_mb = sum(f for f, _ in gpus)
             fit_target = compute_fit_targets(gpus)
             safe_target = ",".join(str(int(int(x) * 1.4)) for x in fit_target.split(","))
-            gpu_common = base_cmd + ["-fa", "on"]
+            gpu_common = base_cmd + ["-fa", "auto" if profile == "swarm" else "on"]
             if len(gpus) > 1:
                 gpu_common += ["--split-mode", "layer"]
             # Offload MoE experts to RAM automatically when model exceeds 80% of free VRAM
             moe_flag = ["--cpu-moe"] if size_mb > total_free_mb * 0.80 else []
+            if profile == "swarm":
+                n_parallel = int(os.environ.get("ATLAS_PARALLEL", "5"))
+                swarm_ctx = int(os.environ.get("ATLAS_CTX_SIZE", "163840"))
+                reasoning = os.environ.get("ATLAS_REASONING", "off")
+                extra_ot: list[str] = []
+                low_name = f"{self.alias} {self.model_path}".lower()
+                if "gemma-4" in low_name or "gemma4" in low_name:
+                    extra_ot = ["-ot", "per_layer_token_embd=CPU"]
+                attempts.append((
+                    f"gpu-swarm({len(gpus)}x,{n_parallel}p)",
+                    gpu_common + [
+                        "-c", str(swarm_ctx),
+                        "-np", str(n_parallel),
+                        "--reasoning", reasoning,
+                        "-ngl", "auto",
+                        "--fit", "on",
+                        "--fit-target", "1024",
+                    ] + moe_flag + extra_ot,
+                ))
             attempts.append((f"gpu-fit({len(gpus)}x)", gpu_common + ["-c", str(ctx_size), "--fit", "on", "--fit-target", fit_target] + moe_flag))
             attempts.append((f"gpu-fit-safe({len(gpus)}x)", gpu_common + ["-c", "2048", "--fit", "on", "--fit-target", safe_target] + moe_flag))
             attempts.append(("gpu-partial-offload", gpu_common + ["-c", "2048", "-ngl", "16"] + moe_flag))

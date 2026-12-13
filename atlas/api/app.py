@@ -241,6 +241,10 @@ class AtlasRuntimeManager:
         with self._lock:
             rec = self.registry.get_model(alias_or_id)
             if rec is None:
+                # Drop-in fallback: if a client sends a generic model name (like raw llama-server's
+                # default model string) and a model is already loaded, route straight to it.
+                if self._loaded:
+                    return next(iter(self._loaded.values()))
                 raise KeyError(f"Model not registered: {alias_or_id}")
             key = rec.alias or rec.model_id
             if key in self._loaded:
@@ -853,11 +857,19 @@ def run_server(
     port: int = DEFAULT_PORT,
     db_path: str | Path | None = None,
     dashboard_root: Path | None = None,
+    profile: str = "default",
+    preload: str | None = None,
 ) -> None:
+    if profile:
+        os.environ["ATLAS_PROFILE"] = profile
     rt = AtlasRuntimeManager(db_path=db_path)
+    if preload:
+        print(f"Preloading model '{preload}' with profile '{profile}'...", flush=True)
+        lm = rt.load_model(preload)
+        print(f"Preloaded '{lm.alias}' on {lm.device} in {lm.load_seconds:.2f}s", flush=True)
     root = dashboard_root or DEFAULT_ROOT
     server = UnifiedAtlasServer((host, port), rt, root)
-    print(f"Whisper ATLAS listening on http://{host}:{port}")
+    print(f"Whisper ATLAS listening on http://{host}:{port} (profile={profile})")
     print(f"  Dashboard : http://{host}:{port}/")
     print(f"  OpenAI API: http://{host}:{port}/v1/chat/completions")
     print(f"  Ollama API: http://{host}:{port}/api/tags")
@@ -877,8 +889,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--host", default=DEFAULT_HOST)
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--db", default=None, help="Path to SQLite model registry")
+    p.add_argument("--profile", choices=["default", "swarm"], default="default", help="Execution profile (swarm = 5 parallel slots, 160K ctx)")
+    p.add_argument("--preload", default=None, help="Model alias to preload on startup")
     ns = p.parse_args(argv)
-    run_server(host=ns.host, port=ns.port, db_path=ns.db)
+    run_server(host=ns.host, port=ns.port, db_path=ns.db, profile=ns.profile, preload=ns.preload)
     return 0
 
 
