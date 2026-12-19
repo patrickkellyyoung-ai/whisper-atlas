@@ -44,8 +44,12 @@ if TYPE_CHECKING:
 from atlas.api.routes_openai import format_chat_prompt, handle_models_route, openai_error
 from atlas.api.static import ALLOWED_EXTENSIONS, CONTENT_TYPES, DEFAULT_ROOT
 from atlas.backends.registry import default_registry
+from atlas.native.cutover.default_backend_switch import NativeBackendPlugin
 from atlas.discovery import scan_roots
 from atlas.inspector import inspect_model
+from atlas.native.perf.sse_ring_buffer import SSERingBuffer
+from atlas.native.cutover.atlas_web_ui import telemetry_snapshot
+from atlas.native.text.think_splitter import split_reasoning
 from atlas.registry import ModelRegistry
 from atlas.sources.factory import open_tensor_source
 
@@ -156,6 +160,10 @@ class AtlasRuntimeManager:
         db.parent.mkdir(parents=True, exist_ok=True)
         self.db_path = str(db)
         self.registry = ModelRegistry(db_path=self.db_path)
+        # The native plugin is the preferred production path. It is probed at
+        # load time; installations without the native FFI retain the existing
+        # tensor loader as a compatibility fallback.
+        self.native_backend = NativeBackendPlugin()
         self._lock = threading.RLock()
         self._loaded: dict[str, LoadedModel] = {}
         self.silicon_steering: SteeringController | None = None
@@ -257,6 +265,26 @@ class AtlasRuntimeManager:
             key = rec.alias or rec.model_id
             if key in self._loaded:
                 return self._loaded[key]
+
+            if self.native_backend.is_available():
+                t0 = time.perf_counter()
+                src = open_tensor_source(rec.canonical_path)
+                try:
+                    tokenizer = _load_tokenizer(rec.canonical_path)
+                    plugin = NativeBackendPlugin(self.native_backend.backend, tokenizer)
+                    plugin.load(src, {"device": device or "auto", "model_id": rec.model_id,
+                                      "format": rec.model_format})
+                except Exception:
+                    src.close()
+                    raise
+                elapsed = time.perf_counter() - t0
+                lm = LoadedModel(alias=key, model_id=rec.model_id,
+                                 source_path=rec.canonical_path, device=plugin.device,
+                                 dtype=plugin.dtype, source=plugin, model=plugin,
+                                 tokenizer=tokenizer, load_seconds=elapsed, vram_bytes=0)
+                self._loaded[key] = lm
+                self.log("INFO", "loader", f"Loaded {key} with native backend {plugin.backend.name()} in {elapsed:.2f}s")
+                return lm
 
             import torch
             from atlas.backends.torch_cuda_model import TorchCudaModel
@@ -528,6 +556,20 @@ class UnifiedAtlasHandler(BaseHTTPRequestHandler):
         path = parsed.path
         rt = self.server.runtime
 
+        if path == "/ui":
+            self._serve_static("ui.html")
+            return
+        if path == "/ui/telemetry":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            payload = json.dumps(telemetry_snapshot(rt), allow_nan=False).encode("utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
         if path == "/v1/atlas/performance":
             from atlas.silicon.api_perf_toggles import handle_performance_route
             response = handle_performance_route("GET", path, None, rt.silicon_performance)
@@ -575,6 +617,21 @@ class UnifiedAtlasHandler(BaseHTTPRequestHandler):
         if path == "/metrics":
             hw = rt.hardware_snapshot()
             self._send_json(200, hw)
+            return
+        if path == "/v1/atlas/metrics":
+            from atlas.native.perf.metrics_endpoint import render_metrics
+
+            formats = urllib.parse.parse_qs(parsed.query, keep_blank_values=True).get("format", ["json"])
+            if len(formats) != 1 or formats[0] not in ("json", "prometheus"):
+                self._send_json(400, openai_error("format must be json or prometheus", code="invalid_format"))
+                return
+            ctype, data = render_metrics(rt.hardware_snapshot(), formats[0])
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
             return
         if path == "/v1/models" or path.startswith("/v1/models/"):
             status, payload = handle_models_route("GET", path, rt.registry)  # type: ignore[misc]
@@ -911,7 +968,12 @@ class UnifiedAtlasHandler(BaseHTTPRequestHandler):
                 model_name, messages, max_tokens=max_tokens, temperature=temperature, top_p=top_p
             )
             if not stream:
-                text = "".join(gen)
+                fields: dict[str, list[str]] = {"content": [], "reasoning_content": []}
+                for field, text in split_reasoning(gen):
+                    fields[field].append(text)
+                message = {"role": "assistant", "content": "".join(fields["content"])}
+                if fields["reasoning_content"]:
+                    message["reasoning_content"] = "".join(fields["reasoning_content"])
                 self._send_json(200, {
                     "id": cmpl_id,
                     "object": "chat.completion",
@@ -919,28 +981,46 @@ class UnifiedAtlasHandler(BaseHTTPRequestHandler):
                     "model": model_name,
                     "choices": [{
                         "index": 0,
-                        "message": {"role": "assistant", "content": text},
+                        "message": message,
                         "finish_reason": "stop",
                     }],
                 })
                 return
 
+            try:
+                staging = SSERingBuffer()
+            except (OSError, AttributeError) as exc:
+                rt.log("WARNING", "inference", f"SSE page locking unavailable: {exc}; using pageable staging")
+                staging = SSERingBuffer(pin=False)
+            with staging:
+                self._send_native_sse(gen, cmpl_id, created, model_name, staging)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+        except Exception as exc:
+            rt.log("ERROR", "inference", f"Chat error ({model_name}): {exc}")
+            self._send_json(400, openai_error(str(exc), code="inference_error"))
+
+    def _send_native_sse(
+        self, gen: Iterator[str], cmpl_id: str, created: int, model_name: str,
+        staging: SSERingBuffer,
+    ) -> None:
+        self.close_connection = True
+        try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Connection", "close")
             self.end_headers()
-            for chunk in gen:
+            for field, chunk in split_reasoning(gen):
                 evt = {
                     "id": cmpl_id,
                     "object": "chat.completion.chunk",
                     "created": created,
                     "model": model_name,
-                    "choices": [{"index": 0, "delta": {"content": chunk}, "finish_reason": None}],
+                    "choices": [{"index": 0, "delta": {field: chunk}, "finish_reason": None}],
                 }
-                self.wfile.write(f"data: {json.dumps(evt)}\n\n".encode("utf-8"))
-                self.wfile.flush()
+                staging.flush_frame(self.wfile, f"data: {json.dumps(evt)}\n\n".encode("utf-8"))
             done_evt = {
                 "id": cmpl_id,
                 "object": "chat.completion.chunk",
@@ -948,13 +1028,15 @@ class UnifiedAtlasHandler(BaseHTTPRequestHandler):
                 "model": model_name,
                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
             }
-            self.wfile.write(f"data: {json.dumps(done_evt)}\n\ndata: [DONE]\n\n".encode("utf-8"))
-            self.wfile.flush()
+            staging.flush_frame(self.wfile, f"data: {json.dumps(done_evt)}\n\ndata: [DONE]\n\n".encode("utf-8"))
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
         except Exception as exc:
-            rt.log("ERROR", "inference", f"Chat error ({model_name}): {exc}")
-            self._send_json(400, openai_error(str(exc), code="inference_error"))
+            self.server.runtime.log("ERROR", "inference", f"SSE stream failed ({model_name}): {exc}")
+        finally:
+            close = getattr(gen, "close", None)
+            if close is not None:
+                close()
 
     def _handle_ollama_gen(self, path: str, body: dict[str, Any]) -> None:
         rt = self.server.runtime

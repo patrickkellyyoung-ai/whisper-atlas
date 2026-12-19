@@ -49,9 +49,16 @@ def build_parser() -> argparse.ArgumentParser:
     compression.add_argument("args", nargs=argparse.REMAINDER)
 
     silicon = sub.add_parser("silicon", help="select and verify a live compute backend")
-    from atlas.silicon.cli_backends import add_backend_arguments
-    add_backend_arguments(silicon)
-    silicon.add_argument("--self-test", action="store_true", help="run live hardware acceptance tests")
+    # Backend-specific options are parsed by cli_backends.main only when the
+    # silicon command is invoked. Building generic help/version must not import
+    # optional PyTorch/CUDA modules.
+    silicon.add_argument("args", nargs=argparse.REMAINDER)
+
+    v3s = sub.add_parser("v3-status", help="show Whisper ATLAS v3.0 Zero-Wrapper native engine status")
+    v3s.add_argument("args", nargs=argparse.REMAINDER)
+
+    v3 = sub.add_parser("v3", help="run Whisper ATLAS v3.0 native CLI commands")
+    v3.add_argument("args", nargs=argparse.REMAINDER)
 
     for name, help_text in (
         ("discover", "scan directories for GGUF / Safetensors models"),
@@ -79,6 +86,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return perf_main(raw_argv[2:])
             from atlas.silicon.cli_backends import main as silicon_main
             return silicon_main(raw_argv[1:])
+        if cmd0 == "v3-status":
+            from atlas.native import AtlasV3Engine
+            from atlas.backends.registry import default_registry
+            payload = AtlasV3Engine().status()
+            payload["registered_backends"] = default_registry().names()
+            print(json.dumps(payload, indent=2))
+            return 0
+        if cmd0 == "v3":
+            from atlas.native.cutover.atlas_v3_cli import main as v3_cli_main
+            return int(v3_cli_main(raw_argv[1:]) or 0)
         if cmd0 == "serve":
             from atlas.api.app import main as serve_main
             return int(serve_main(raw_argv[1:]) or 0)

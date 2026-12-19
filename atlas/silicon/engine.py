@@ -215,6 +215,24 @@ class AtlasPureSiliconEngine:
 
     # -- ops --
     def elementwise_add(self, a, b):
+        # CUDA cannot launch a zero-block grid. Preserve the normal shape error
+        # contract, then return an empty result on the selected backend without
+        # touching a driver or allocating a kernel pipeline.
+        if self.backend == "cuda" and not isinstance(a, torch.Tensor) and not isinstance(b, torch.Tensor):
+            empty_a = np.asarray(a, dtype=np.float32)
+            empty_b = np.asarray(b, dtype=np.float32)
+            if empty_a.shape != empty_b.shape:
+                raise EngineError(f"add shape mismatch: {empty_a.shape} vs {empty_b.shape}")
+            if empty_a.size == 0:
+                return torch.empty(empty_a.shape, dtype=torch.float32,
+                                   device=f"cuda:{self.device_index}")
+        if self.backend == "wgpu":
+            empty_a = np.asarray(a, dtype=np.float32)
+            empty_b = np.asarray(b, dtype=np.float32)
+            if empty_a.shape != empty_b.shape:
+                raise EngineError(f"add shape mismatch: {empty_a.shape} vs {empty_b.shape}")
+            if empty_a.size == 0:
+                return np.empty(empty_a.shape, dtype=np.float32)
         if self.backend == "cuda":
             return self._add_cuda(a, b)
         if self.backend == "wgpu":

@@ -29,3 +29,16 @@ probe_*/
 .atlas_ptx_cache/
 *.db
 *.ptx
+
+
+# Release & runtime hygiene
+.pytest-tmp/
+.final-suite-tmp/
+.clean_venv_verify/
+tmp*/
+atlas_dep_audit_*/
+.whisp*/
+whisp719-*/
+Fred_load/
+*.gguf
+*.safetensors
