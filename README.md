@@ -6,6 +6,7 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](#quick-start)
 [![Rust Core](https://img.shields.io/badge/Core-Rust%20%2B%20CUDA-orange.svg)](#architecture)
 [![API](https://img.shields.io/badge/API-OpenAI%20%2B%20Ollama-magenta.svg)](#api-endpoints)
+[![Portfolio](https://img.shields.io/badge/Portfolio-Patrick%20Kelly%20Young-6366f1.svg)](https://patrickkellyyoung-ai.github.io/)
 
 ---
 
@@ -27,20 +28,15 @@ Traditional local model managers force you to **import and copy** 10–40 GB wei
 
 ## Architecture
 
-```
-┌─────────────────────────────────────────────────────────────────────────┐
-│                    Whisper ATLAS Control Plane (HTTP)                   │
-│  Web Dashboard (/) · OpenAI API (/v1/*) · Ollama API (/api/*) · CLI     │
-├──────────────────────────────┬──────────────────────────────────────────┤
-│  Zero-Copy Virtual Registry  │  Universal Auto-Discovery                │
-│  (SQLite reference paths,    │  (Ollama blobs, LM Studio, HF Hub,       │
-│   fingerprints, no copies)   │   local GGUF & Safetensors folders)      │
-├──────────────────────────────┴──────────────────────────────────────────┤
-│                   Universal Tensor & Backend Layer                      │
-│  • Rust Core (atlas_core): GGUF/Safetensors mmap, K/I-quant SIMD, MoE   │
-│  • TorchCudaModel: Native BF16/FP16 + KV-cached Safetensors on CUDA     │
-│  • GgufCudaPlugin: Portable 0/1/N-GPU --fit + --cpu-moe + OOM backoff   │
-└─────────────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+    Clients["Clients: OpenAI SDK · Ollama Clients · Whisper APEX · Web Dashboard (/)"] --> Control["Whisper ATLAS Control Plane (HTTP / SSE)"]
+    Control --> Registry["Zero-Copy Virtual Registry (SQLite paths & fingerprints — no copies)"]
+    Control --> Discovery["Universal Auto-Discovery (Ollama · LM Studio · HF Hub · Local GGUF/Safetensors)"]
+    Control --> Backends["Universal Tensor & Backend Layer"]
+    Backends --> Rust["Rust Core (atlas_core): mmap, K/I-quant AVX2 SIMD, MoE, Paged KV"]
+    Backends --> Torch["TorchCudaModel: Native BF16/FP16 + KV-cached Safetensors on CUDA"]
+    Backends --> GGUF["GgufCudaPlugin: 0/1/N-GPU --fit + --cpu-moe + 4-step OOM backoff"]
 ```
 
 ---
